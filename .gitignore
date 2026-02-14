@@ -1,0 +1,21 @@
+# Environment file (contains secrets)
+.env
+
+# Docker Desktop files
+*.vhdx
+
+# Backup files
+*.sql
+*.bak
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Editor files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
