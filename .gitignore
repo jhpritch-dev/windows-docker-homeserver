@@ -19,3 +19,9 @@ Desktop.ini
 *~
 .vscode/
 .idea/
+
+# OpenClaw gateway -- publish ONLY the compose file.
+# data/ holds credentials, device identity and session history; repos/ and workspace/
+# are working trees; the .bak/.pre-* files and the PRIOR-SPEC dump are local history.
+openclaw/*
+!openclaw/docker-compose.yml
