@@ -44,9 +44,14 @@ except Exception as e:
 function Cutover-Execsvc {
   Write-Host "`n=== bifrost-execsvc : v5 -> v6 ===" -ForegroundColor Cyan
   Write-Host "before:"; Probe-Sandbox
+  $curTag = (docker inspect bifrost-execsvc --format '{{.Config.Image}}').Trim() -replace '.*:', ''
+  $rollback = "bifrost-execsvc-$curTag-rollback"
+  if (docker ps -a --format '{{.Names}}' | Where-Object { $_ -eq $rollback }) {
+    $rollback = "$rollback-$((docker inspect bifrost-execsvc --format '{{.Id}}').Substring(0,6))"
+  }
   docker stop bifrost-execsvc | Out-Null
-  docker rename bifrost-execsvc bifrost-execsvc-v5-rollback
-  Write-Host "  old container kept as bifrost-execsvc-v5-rollback (stopped)"
+  docker rename bifrost-execsvc $rollback
+  Write-Host "  old container ($curTag) kept as $rollback (stopped)"
   docker run -d `
     --name bifrost-execsvc `
     --restart unless-stopped `
@@ -68,9 +73,17 @@ function Cutover-Kb {
   Write-Host "`n=== bifrost-kb : 1.19 -> 1.20 (and compose finally adopts it) ===" -ForegroundColor Cyan
   $before = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 http://192.168.2.4:8091/projects).Content
   Write-Host "  before: $($before.Length) bytes of /projects"
+  # Rollback name is DERIVED from the tag being replaced, not hardcoded: the first cutover
+  # created bifrost-kb-119-rollback, so a second one collided on the name and would have
+  # failed mid-cutover with the service already stopped.
+  $curTag = (docker inspect bifrost-kb --format '{{.Config.Image}}').Trim() -replace '.*:', ''
+  $rollback = "bifrost-kb-$($curTag -replace '\.', '')-rollback"
+  if (docker ps -a --format '{{.Names}}' | Where-Object { $_ -eq $rollback }) {
+    $rollback = "$rollback-$((docker inspect bifrost-kb --format '{{.Id}}').Substring(0,6))"
+  }
   docker stop bifrost-kb | Out-Null
-  docker rename bifrost-kb bifrost-kb-119-rollback
-  Write-Host "  old container kept as bifrost-kb-119-rollback (stopped)"
+  docker rename bifrost-kb $rollback
+  Write-Host "  old container ($curTag) kept as $rollback (stopped)"
   Push-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
   try { docker compose up -d bifrost-kb } finally { Pop-Location }
   Write-Host "  waiting for the reranker model to load..."
