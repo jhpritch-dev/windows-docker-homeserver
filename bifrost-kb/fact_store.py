@@ -140,9 +140,38 @@ class QuadStore:
                     results.append(r)
         return sorted(results, key=lambda x: x["priority"])[:limit]
 
-    def delete_by_source(self, source: str) -> int:
+    def delete_by_source(self, source: str, project: Optional[str] = None) -> int:
+        """Delete facts for one source document.
+
+        TRACK 8 (2026-09-02): `project` is not optional in practice -- it is only defaulted
+        so the legacy unscoped call still parses. Called WITHOUT a project this deletes every
+        fact whose source matches in EVERY project, so re-indexing report.pdf into project A
+        silently wipes project B's report.pdf facts. Callers that know their project MUST
+        pass it. project="" is meaningful (the legacy unscoped rows) and is NOT treated as
+        absent -- hence the `is None` test rather than a falsy one.
+        """
         with self._lock, self._connect() as conn:
-            cur = conn.execute("DELETE FROM facts WHERE source = ?", (source,))
+            if project is None:
+                cur = conn.execute("DELETE FROM facts WHERE source = ?", (source,))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM facts WHERE source = ? AND project = ?", (source, project)
+                )
+            return cur.rowcount
+
+    def delete_by_project(self, project: str) -> int:
+        """Delete every fact belonging to one project.
+
+        TRACK 8 (2026-09-02): facts were written on ingest and never deleted on teardown, so
+        DELETE /projects/{name} dropped the chroma collection and left the facts behind --
+        orphaned, and worse, they would resurface if a project of the same name were ever
+        recreated. Refuses an empty project: '' is the legacy unscoped bucket (278 rows on
+        Hearth as of this date), and a cascade that swept it would delete unrelated history.
+        """
+        if not project:
+            raise ValueError("delete_by_project requires a non-empty project name")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM facts WHERE project = ?", (project,))
             return cur.rowcount
 
     def count(self, priority: Optional[int] = None) -> int:

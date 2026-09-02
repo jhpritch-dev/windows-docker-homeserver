@@ -346,10 +346,14 @@ async def ingest_document(
     # TRACK 8: extract P1/P2 facts. delete_by_source first so a re-index REPLACES rather
     # than duplicates. Fail-soft: a fact-extraction error must not fail the ingest, because
     # the chroma write above has already succeeded and the document IS in the KB.
+    #
+    # The delete MUST carry `project`. Unscoped (as this shipped in 1.22) a re-index of
+    # report.pdf into project A also deleted project B's report.pdf facts -- filenames are
+    # not unique across projects, and the chroma side has always been per-collection.
     facts_extracted = 0
     if FACT_TIER_ENABLED and quad_store:
         try:
-            quad_store.delete_by_source(filename)
+            quad_store.delete_by_source(filename, project=project)
             facts = _extract_facts(text, filename, project)
             if facts:
                 facts_extracted = quad_store.add_batch(facts, source=filename,
@@ -557,9 +561,24 @@ async def delete_project(name: str):
     col_name = collection_name(name)
     try:
         chroma.delete_collection(col_name)
-        return {"deleted": name}
     except Exception:
         raise HTTPException(status_code=404, detail=f"Project not found: {name}")
+
+    # TRACK 8 (2026-09-02): cascade to the fact store. Facts were written on ingest and never
+    # deleted on teardown, so deleting a project left its facts behind -- and they would
+    # resurface the moment a project of the same name was recreated. Ordered AFTER the chroma
+    # delete so a 404 costs nothing; fail-soft so a fact-store error cannot leave the caller
+    # believing the project still exists when its vectors are already gone.
+    facts_deleted = 0
+    if FACT_TIER_ENABLED and quad_store:
+        try:
+            facts_deleted = quad_store.delete_by_project(name)
+        except Exception as e:  # noqa: BLE001
+            log.warning("project %s: chroma collection deleted but its facts may remain "
+                        "(%s: %s)", name, type(e).__name__, e)
+            return {"deleted": name, "facts_deleted": None,
+                    "warning": "vectors deleted; fact-store cleanup failed"}
+    return {"deleted": name, "facts_deleted": facts_deleted}
 
 
 class SessionCreate(BaseModel):
@@ -804,7 +823,19 @@ async def delete_document(filename: str, project: str = Query("default"), sessio
         if not existing["ids"]:
             raise HTTPException(status_code=404, detail=f"Document not found: {filename}")
         col.delete(ids=existing["ids"])
-        return {"deleted": filename, "chunks_removed": len(existing["ids"])}
+        # TRACK 8 (2026-09-02): same cascade as delete_project, scoped to this document AND
+        # this project. `proj` is the session id for session deletes, which is exactly the
+        # value ingest stored, so the scope matches on both paths.
+        facts_deleted = 0
+        if FACT_TIER_ENABLED and quad_store:
+            try:
+                facts_deleted = quad_store.delete_by_source(filename, project=proj)
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s: chunks removed but fact cleanup FAILED (%s: %s)",
+                            filename, type(e).__name__, e)
+                facts_deleted = None
+        return {"deleted": filename, "chunks_removed": len(existing["ids"]),
+                "facts_deleted": facts_deleted}
     except HTTPException:
         raise
     except Exception as e:
