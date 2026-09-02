@@ -45,8 +45,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-# TRACK 8 (2026-09-02): P1/P2 deterministic fact tier. Both modules are lifted UNCHANGED
-# from bifrost-platform@3fef028 -- own the store, own the extractor, buy nothing.
+# TRACK 8 (2026-09-02): P1/P2 deterministic fact tier, from bifrost-platform@3fef028.
+# extract_facts.py is UNCHANGED. fact_store.py is 3fef028 PLUS project scoping: its schema
+# had no project column, so an unscoped fact tier sitting above retrieve_context() at
+# similarity 1.0 leaked across projects -- observed live, a demo-ogden-city query returning
+# P1 facts sourced from EHN-Insurance-Broker-RFP.pdf.
 from fact_store import QuadStore
 from extract_facts import extract_facts as _extract_facts
 
@@ -172,7 +175,7 @@ app.add_middleware(
 quad_store = None
 
 
-def fact_chunks(question: str, limit: int) -> list[dict]:
+def fact_chunks(question: str, limit: int, project: str) -> list[dict]:
     """P1/P2 facts shaped like retrieval chunks so callers can prepend them.
 
     Deliberately NOT folded into retrieve_context(): that function and rerank_chunks() are the
@@ -181,10 +184,14 @@ def fact_chunks(question: str, limit: int) -> list[dict]:
     to the reranker -- a deterministic fact has no business being re-scored by a cross-encoder
     trained on passage relevance.
     """
-    if not (FACT_TIER_ENABLED and quad_store and limit > 0):
+    if not (FACT_TIER_ENABLED and quad_store and limit > 0 and project):
         return []
     try:
-        rows = quad_store.search(question, limit=limit)
+        # SCOPED, and it fails closed: facts written before the project column existed carry
+        # project='' and match nothing. retrieve_context() below treats project isolation as a
+        # hard rule; an unscoped fact tier sitting above it at similarity 1.0 would have
+        # quietly reintroduced the cross-project leak that path exists to prevent.
+        rows = quad_store.search(question, limit=limit, project=project)
     except Exception as e:  # noqa: BLE001 -- the fact tier must never take the KB down
         log.warning("fact tier search FAILED (%s: %s) -- serving P3 vector results only",
                     type(e).__name__, e)
@@ -345,7 +352,8 @@ async def ingest_document(
             quad_store.delete_by_source(filename)
             facts = _extract_facts(text, filename, project)
             if facts:
-                facts_extracted = quad_store.add_batch(facts, source=filename)
+                facts_extracted = quad_store.add_batch(facts, source=filename,
+                                                      project=project)
             log.info("%s: %d facts extracted (P1/P2)", filename, facts_extracted)
         except Exception as e:  # noqa: BLE001
             log.warning("%s: fact extraction FAILED (%s: %s) -- document is still indexed "
@@ -640,7 +648,7 @@ async def retrieve(req: QueryRequest):
         chunks = rerank_chunks(req.question, chunks, req.top_k)
         reranked = True
     # TRACK 8: facts on top, after reranking, never through it.
-    facts = fact_chunks(req.question, req.top_k)
+    facts = fact_chunks(req.question, req.top_k, proj)
     chunks = facts + chunks
     return {"question": req.question, "project": proj, "chunks": chunks, "reranked": reranked,
             "tiers": {"facts": len(facts), "chroma": len(chunks) - len(facts)}}
@@ -659,6 +667,9 @@ async def reranker_status():
 class FactSearchRequest(BaseModel):
     query: str
     limit: int = 10
+    # None = search every project. This is the ADMIN surface and is deliberately unscoped by
+    # default so legacy facts (project='') stay inspectable; retrieval is always scoped.
+    project: Optional[str] = None
 
 
 @app.get("/facts/stats")
@@ -677,7 +688,7 @@ async def facts_search(req: FactSearchRequest):
     meaningful empty result, and a silent [] would read as 'no such fact'."""
     if not (FACT_TIER_ENABLED and quad_store):
         raise HTTPException(status_code=503, detail="fact tier not available")
-    results = quad_store.search(req.query, limit=req.limit)
+    results = quad_store.search(req.query, limit=req.limit, project=req.project)
     return {"query": req.query, "results": results, "count": len(results)}
 
 
@@ -720,7 +731,7 @@ async def query(req: QueryRequest):
         chunks = chunks[:req.top_k]
 
     # TRACK 8: facts on top, after reranking, never through it.
-    chunks = fact_chunks(req.question, req.top_k) + chunks
+    chunks = fact_chunks(req.question, req.top_k, proj) + chunks
 
     if not chunks:
         context = "No relevant documents found in the knowledge base."

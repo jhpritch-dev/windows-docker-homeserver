@@ -23,6 +23,7 @@ class QuadStore:
                     context TEXT NOT NULL DEFAULT '',
                     priority INTEGER NOT NULL DEFAULT 1,
                     source TEXT NOT NULL DEFAULT '',
+                    project TEXT NOT NULL DEFAULT '',
                     created_at REAL DEFAULT (unixepoch('now'))
                 );
                 CREATE INDEX IF NOT EXISTS idx_subject ON facts(subject);
@@ -30,39 +31,59 @@ class QuadStore:
                 CREATE INDEX IF NOT EXISTS idx_sp ON facts(subject, predicate);
                 CREATE INDEX IF NOT EXISTS idx_context ON facts(context);
             """)
+            # BIFROST 2026-09-02: migrate a pre-existing db written before `project` existed.
+            # Those rows keep project='' and are therefore NEVER returned by a scoped search,
+            # which is deliberate -- see the note on search().
+            #
+            # The ALTER and its index MUST come after the executescript above, not inside it:
+            # against a legacy table CREATE INDEX ... ON facts(project) refers to a column that
+            # does not exist yet, and the whole script fails with "no such column: project".
+            # CREATE TABLE IF NOT EXISTS is a no-op on that table, so the column only ever
+            # arrives via this ALTER.
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(facts)")]
+            if "project" not in cols:
+                conn.execute("ALTER TABLE facts ADD COLUMN project TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_project ON facts(project)")
 
     def _connect(self):
         return sqlite3.connect(self.db_path, check_same_thread=False)
 
     def add(self, subject: str, predicate: str, object_: str,
-            context: str = "", priority: int = 1, source: str = "") -> int:
+            context: str = "", priority: int = 1, source: str = "",
+            project: str = "") -> int:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO facts (subject,predicate,object,context,priority,source) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO facts (subject,predicate,object,context,priority,source,project) "
+                "VALUES (?,?,?,?,?,?,?)",
                 (subject.strip(), predicate.strip(), object_.strip(),
-                 context.strip(), priority, source.strip())
+                 context.strip(), priority, source.strip(), project.strip())
             )
             return cur.lastrowid
 
-    def add_batch(self, facts: list[dict], source: str = "") -> int:
+    def add_batch(self, facts: list[dict], source: str = "", project: str = "") -> int:
         """Insert multiple facts in a single transaction. Returns count inserted."""
         with self._lock, self._connect() as conn:
             rows = [
                 (f["subject"].strip(), f["predicate"].strip(), f["object"].strip(),
                  f.get("context", "").strip(), f.get("priority", 1),
-                 source or f.get("source", ""))
+                 source or f.get("source", ""),
+                 (project or f.get("project", "")).strip())
                 for f in facts
             ]
             conn.executemany(
-                "INSERT INTO facts (subject,predicate,object,context,priority,source) VALUES (?,?,?,?,?,?)",
+                "INSERT INTO facts (subject,predicate,object,context,priority,source,project) "
+                "VALUES (?,?,?,?,?,?,?)",
                 rows,
             )
             return len(rows)
 
     def query(self, subject: Optional[str] = None, predicate: Optional[str] = None,
               context: Optional[str] = None, priority: Optional[int] = None,
-              limit: int = 20) -> list[dict]:
+              limit: int = 20, project: Optional[str] = None) -> list[dict]:
         clauses, params = [], []
+        if project is not None:
+            clauses.append("project = ?")
+            params.append(project)
         if subject:
             clauses.append("LOWER(subject) LIKE LOWER(?)")
             params.append(f"%{subject}%")
@@ -76,27 +97,42 @@ class QuadStore:
             clauses.append("priority = ?")
             params.append(priority)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT subject,predicate,object,context,priority,source FROM facts {where} ORDER BY priority ASC, id DESC LIMIT ?"
+        sql = f"SELECT subject,predicate,object,context,priority,source,project FROM facts {where} ORDER BY priority ASC, id DESC LIMIT ?"
         params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [
             {"subject": r[0], "predicate": r[1], "object": r[2],
-             "context": r[3], "priority": r[4], "source": r[5]}
+             "context": r[3], "priority": r[4], "source": r[5], "project": r[6]}
             for r in rows
         ]
 
-    def search(self, query_str: str, limit: int = 10) -> list[dict]:
-        """Search across subject, predicate, and context fields."""
+    def search(self, query_str: str, limit: int = 10,
+               project: Optional[str] = None) -> list[dict]:
+        """Search across subject, predicate, and context fields.
+
+        BIFROST 2026-09-02 -- PROJECT SCOPING. Passing `project` restricts the search to facts
+        recorded for that project, and it FAILS CLOSED: rows written before the project column
+        existed carry project='' and therefore match nothing, so legacy facts of unknown
+        provenance can never surface in a scoped retrieval. They remain visible through an
+        unscoped search (project=None), which is the admin/inspection surface.
+
+        This matters because pipeline.py's retrieve_context() treats project isolation as a
+        hard rule -- it refuses to fall back across collections and logs loudly when a
+        collection is missing. An unscoped fact tier sitting ABOVE that, at similarity 1.0,
+        would have quietly reintroduced exactly the cross-project leak that path forbids.
+        Observed before the fix: a query against demo-ogden-city returned P1 facts sourced
+        from EHN-Insurance-Broker-RFP.pdf.
+        """
         terms = query_str.lower().split()
         results = []
         seen = set()
         for term in terms[:5]:
             if len(term) < 2:
                 continue
-            rows = (self.query(subject=term, limit=limit)
-                    + self.query(predicate=term, limit=limit)
-                    + self.query(context=term, limit=limit))
+            rows = (self.query(subject=term, limit=limit, project=project)
+                    + self.query(predicate=term, limit=limit, project=project)
+                    + self.query(context=term, limit=limit, project=project))
             for r in rows:
                 key = (r["subject"], r["predicate"], r["object"])
                 if key not in seen:

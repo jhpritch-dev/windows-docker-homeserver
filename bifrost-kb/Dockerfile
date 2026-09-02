@@ -29,9 +29,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY patch_chroma.py .
 RUN python patch_chroma.py
 
-# TRACK 8 (2026-09-02): the P1/P2 fact tier, lifted unchanged from
-# bifrost-platform@3fef028. pipeline.py imports both at module load, so a
-# missing one is a startup crash, not a degraded mode -- keep them together.
+# TRACK 8 (2026-09-02): the P1/P2 fact tier, from bifrost-platform@3fef028
+# (extract_facts.py unchanged; fact_store.py plus project scoping). pipeline.py
+# imports both at module load, so a missing one is a startup crash rather than a
+# degraded mode -- keep them together.
 COPY fact_store.py extract_facts.py .
 COPY pipeline.py .
 RUN mkdir -p /data/chroma /data/inbox /data/processed /data/rejected
