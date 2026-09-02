@@ -1,0 +1,19 @@
+# Deny-by-default build context. 2026-09-02, MASTER PLAN v4.0 TRACK 6.
+#
+# Nothing is leaking today -- every Dockerfile here uses explicit `COPY <file>`, never
+# `COPY . .`. This is about the FUTURE: these directories sit inside a repo that until today
+# would have staged .env.backup under `git add -A`. A stray .env, *.bak or credential dropped
+# into a context directory would be inside the build context immediately, and would enter the
+# image the moment anyone widens a COPY.
+#
+# Deny-list shape was rejected deliberately: it needs updating every time a new secret shape
+# appears, which is exactly how this repo's .gitignore came to miss .env.backup.
+#
+# INVARIANT: adding this file must not change the image. Verified by rebuilding and comparing
+# /app byte-for-byte against the image built without it. A .dockerignore that changes the
+# image is a .dockerignore that is wrong.
+*
+!Dockerfile
+!pipeline.py
+!requirements.txt
+!patch_chroma.py
