@@ -880,7 +880,7 @@ services:
       - default
 
   bifrost-kb:
-    image: bifrost/knowledge-base:1.22
+    image: bifrost/knowledge-base:1.23
     container_name: bifrost-kb
     ports:
       - "8091:8090"
