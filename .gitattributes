@@ -1,8 +1,16 @@
 # 2026-09-02. Scoped to the image build contexts only -- deliberately NOT a repo-wide rule.
 #
 # Every source file in these contexts was extracted byte-exact from the RUNNING container and
-# is COPYed straight back into the rebuilt image. All of them are CRLF (the Linux images were
-# built from Windows working copies), and patch_chroma.py additionally carries a UTF-8 BOM.
+# is COPYed straight back into the rebuilt image.
+#
+# CORRECTED 2026-09-02: an earlier version of this comment said "all of them are CRLF".
+# Measured, they are LF -- except patch_chroma.py, which is MIXED (1 CRLF, 10 LF) and also
+# carries a UTF-8 BOM. The original claim came from a broken check (`grep -c $''` whose
+# pattern collapsed to empty and so matched every line, in every file).
+#
+# The rule below is unchanged, and the correction makes it MORE clearly right, not less:
+# core.autocrlf is true here, so LF files are checked out as CRLF. That is a conversion in
+# the direction that actually happens, and it would rewrite the bytes landing in /app.
 #
 # core.autocrlf is true here, so ANY normalisation -- in either direction -- changes the bytes
 # that land in /app. The canary's `source_digest` invariant hashes exactly those files inside

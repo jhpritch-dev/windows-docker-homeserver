@@ -43,10 +43,18 @@ Sources were recovered, not authored: layer commands from `docker image history 
 files extracted byte-exact from the RUNNING containers, and `bifrost-execsvc`'s six vendored
 wheels copied out of its own image so the pip layer stays `--no-index` and cannot drift.
 
-`.gitattributes` marks these paths `-text`. Every source file is CRLF and `patch_chroma.py`
-carries a BOM -- the Linux images were built from Windows working copies. With
-`core.autocrlf=true`, any normalisation changes the bytes landing in `/app` and turns
-`source_digest` red on a change nobody made.
+`.gitattributes` marks these paths `-text`. The sources are LF, except `patch_chroma.py`
+which is mixed (1 CRLF, 10 LF) and carries a UTF-8 BOM. `core.autocrlf` is true on this
+machine, so a plain checkout would rewrite those LF files to CRLF -- changing the bytes
+landing in `/app` and turning `source_digest` red on a change nobody made. `-text`
+disables the conversion in both directions.
+
+*(Corrected 2026-09-02: this section previously said every source file was CRLF. It came
+from a broken check whose pattern collapsed to empty and matched every line of every
+file. Measure line endings by counting `
+` against bare `
+`, not with a grep whose
+pattern you have not verified is non-empty.)*
 
 ## The invariant when touching a context
 
