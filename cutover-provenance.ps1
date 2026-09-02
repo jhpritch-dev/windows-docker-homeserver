@@ -70,7 +70,12 @@ function Cutover-Execsvc {
 }
 
 function Cutover-Kb {
-  Write-Host "`n=== bifrost-kb : 1.19 -> 1.20 (and compose finally adopts it) ===" -ForegroundColor Cyan
+  # Read the CURRENT tag before anything moves, so the banner reports reality rather than
+  # a hardcoded pair. The old banner said "1.19 -> 1.20" on every run, including the run
+  # that actually went 1.21 -> 1.22.
+  $curTagPreview = (docker inspect bifrost-kb --format '{{.Config.Image}}').Trim()
+  $target = (Select-String -Path "$PSScriptRoot\docker-compose.yml" -Pattern 'image: (bifrost/knowledge-base:\S+)').Matches[0].Groups[1].Value
+  Write-Host "`n=== bifrost-kb : $curTagPreview -> $target ===" -ForegroundColor Cyan
   $before = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 http://192.168.2.4:8091/projects).Content
   Write-Host "  before: $($before.Length) bytes of /projects"
   # Rollback name is DERIVED from the tag being replaced, not hardcoded: the first cutover
