@@ -1,0 +1,101 @@
+<#
+.SYNOPSIS
+  Cut bifrost-kb / bifrost-execsvc over to their provenance-labelled images, with verification.
+
+.DESCRIPTION
+  Both images were rebuilt 2026-09-02 from committed build contexts (this repo @ 75290b3) and
+  their /app contents were verified byte-identical to what was already running -- the ONLY
+  intended change is that the image now carries org.opencontainers.image.revision, which is
+  what the canary invariant image_source_in_git checks.
+
+  bifrost-execsvc's run configuration previously existed NOWHERE except the Docker daemon: it
+  is not in docker-compose.yml and there was no run script. It is reproduced verbatim below
+  from `docker inspect` of the v5 container -- including the static IP, which matters because
+  bifrost-sandbox is an internal network and 172.31.240.240:8000 is how the k3d node reaches
+  the sandbox. Losing that address silently breaks the router's execution path.
+
+  bifrost-kb is declared in docker-compose.yml but the LIVE container was hand-run (it carries
+  no com.docker.compose.* labels), which is why `docker compose up -d` hits a name conflict
+  instead of recreating it. Renaming the old container lets compose adopt the service properly,
+  which also fixes the standing drift where compose said 1.18 while 1.19 was running.
+  Verified before writing this: compose and the live container agree on all 14 env vars.
+
+  The previous container is RENAMED, never removed, so rollback is a rename away.
+
+.EXAMPLE
+  .\cutover-provenance.ps1 -Service execsvc
+  .\cutover-provenance.ps1 -Service kb
+#>
+[CmdletBinding()]
+param([Parameter(Mandatory)][ValidateSet('kb','execsvc','both')][string]$Service)
+$ErrorActionPreference = 'Stop'
+
+function Probe-Sandbox {
+  docker run --rm --network bifrost-sandbox python:3.11.15-slim python -c @"
+import urllib.request
+try:
+    r = urllib.request.urlopen('http://172.31.240.240:8000/healthz', timeout=8)
+    print('  sandbox HTTP', r.status, r.read().decode()[:80])
+except Exception as e:
+    print('  sandbox UNREACHABLE:', type(e).__name__, e)
+"@
+}
+
+function Cutover-Execsvc {
+  Write-Host "`n=== bifrost-execsvc : v5 -> v6 ===" -ForegroundColor Cyan
+  Write-Host "before:"; Probe-Sandbox
+  docker stop bifrost-execsvc | Out-Null
+  docker rename bifrost-execsvc bifrost-execsvc-v5-rollback
+  Write-Host "  old container kept as bifrost-execsvc-v5-rollback (stopped)"
+  docker run -d `
+    --name bifrost-execsvc `
+    --restart unless-stopped `
+    --network bifrost-sandbox --ip 172.31.240.240 `
+    --user 1000:1000 `
+    --memory 512m --cpus 0.5 `
+    --read-only `
+    --cap-drop ALL `
+    --security-opt no-new-privileges `
+    --tmpfs /tmp:size=64m `
+    --tmpfs /var/tmp:size=16m `
+    bifrost-aio-sandbox:v6 | Out-Null
+  Start-Sleep -Seconds 6
+  Write-Host "after:"; Probe-Sandbox
+  docker ps --filter name=bifrost-execsvc --format "  {{.Names}}  {{.Image}}  {{.Status}}"
+}
+
+function Cutover-Kb {
+  Write-Host "`n=== bifrost-kb : 1.19 -> 1.20 (and compose finally adopts it) ===" -ForegroundColor Cyan
+  $before = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 http://192.168.2.4:8091/projects).Content
+  Write-Host "  before: $($before.Length) bytes of /projects"
+  docker stop bifrost-kb | Out-Null
+  docker rename bifrost-kb bifrost-kb-119-rollback
+  Write-Host "  old container kept as bifrost-kb-119-rollback (stopped)"
+  Push-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
+  try { docker compose up -d bifrost-kb } finally { Pop-Location }
+  Write-Host "  waiting for the reranker model to load..."
+  for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Seconds 5
+    try {
+      $after = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 http://192.168.2.4:8091/projects).Content
+      Write-Host "  after : $($after.Length) bytes of /projects"
+      if ($after -eq $before) { Write-Host "  /projects IDENTICAL to pre-cutover" -ForegroundColor Green }
+      else { Write-Warning "  /projects CHANGED -- compare before trusting the cutover" }
+      break
+    } catch { }
+  }
+  docker ps --filter name=bifrost-kb --format "  {{.Names}}  {{.Image}}  {{.Status}}"
+}
+
+if ($Service -in 'execsvc','both') { Cutover-Execsvc }
+if ($Service -in 'kb','both')      { Cutover-Kb }
+
+Write-Host "`n=== revision labels now live ===" -ForegroundColor Cyan
+docker ps --format "{{.Names}}`t{{.Image}}" | ForEach-Object {
+  $n, $i = $_ -split "`t"
+  if ($i -match 'bifrost|kb-bridge|sandbox') {
+    $rev = docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' $i 2>$null
+    "  {0,-24} {1,-32} revision={2}" -f $n, $i, $(if ($rev) { $rev } else { '<none>' })
+  }
+}
+Write-Host "`nIf all four read a revision, tell Claude and it will clear the last two ledger entries."
