@@ -84,7 +84,11 @@ function Cutover-Kb {
   docker stop bifrost-kb | Out-Null
   docker rename bifrost-kb $rollback
   Write-Host "  old container ($curTag) kept as $rollback (stopped)"
-  Push-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
+  # $PSScriptRoot, NOT $MyInvocation.MyCommand.Path: inside a function the latter describes
+  # the FUNCTION and its .Path is null, so Split-Path threw -- after the container had
+  # already been stopped and renamed. The service was left down mid-cutover. $PSScriptRoot
+  # is the script's directory in every scope.
+  Push-Location $PSScriptRoot
   try { docker compose up -d bifrost-kb } finally { Pop-Location }
   Write-Host "  waiting for the reranker model to load..."
   for ($i = 0; $i -lt 30; $i++) {
