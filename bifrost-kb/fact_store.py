@@ -1,0 +1,137 @@
+"""
+BIFROST QuadStore — deterministic SPOC fact store backed by SQLite.
+"""
+import sqlite3
+import threading
+from typing import Optional
+
+
+class QuadStore:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _init_db(self):
+        with self._connect() as conn:
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subject TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    object TEXT NOT NULL,
+                    context TEXT NOT NULL DEFAULT '',
+                    priority INTEGER NOT NULL DEFAULT 1,
+                    source TEXT NOT NULL DEFAULT '',
+                    created_at REAL DEFAULT (unixepoch('now'))
+                );
+                CREATE INDEX IF NOT EXISTS idx_subject ON facts(subject);
+                CREATE INDEX IF NOT EXISTS idx_predicate ON facts(predicate);
+                CREATE INDEX IF NOT EXISTS idx_sp ON facts(subject, predicate);
+                CREATE INDEX IF NOT EXISTS idx_context ON facts(context);
+            """)
+
+    def _connect(self):
+        return sqlite3.connect(self.db_path, check_same_thread=False)
+
+    def add(self, subject: str, predicate: str, object_: str,
+            context: str = "", priority: int = 1, source: str = "") -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO facts (subject,predicate,object,context,priority,source) VALUES (?,?,?,?,?,?)",
+                (subject.strip(), predicate.strip(), object_.strip(),
+                 context.strip(), priority, source.strip())
+            )
+            return cur.lastrowid
+
+    def add_batch(self, facts: list[dict], source: str = "") -> int:
+        """Insert multiple facts in a single transaction. Returns count inserted."""
+        with self._lock, self._connect() as conn:
+            rows = [
+                (f["subject"].strip(), f["predicate"].strip(), f["object"].strip(),
+                 f.get("context", "").strip(), f.get("priority", 1),
+                 source or f.get("source", ""))
+                for f in facts
+            ]
+            conn.executemany(
+                "INSERT INTO facts (subject,predicate,object,context,priority,source) VALUES (?,?,?,?,?,?)",
+                rows,
+            )
+            return len(rows)
+
+    def query(self, subject: Optional[str] = None, predicate: Optional[str] = None,
+              context: Optional[str] = None, priority: Optional[int] = None,
+              limit: int = 20) -> list[dict]:
+        clauses, params = [], []
+        if subject:
+            clauses.append("LOWER(subject) LIKE LOWER(?)")
+            params.append(f"%{subject}%")
+        if predicate:
+            clauses.append("LOWER(predicate) LIKE LOWER(?)")
+            params.append(f"%{predicate}%")
+        if context:
+            clauses.append("LOWER(context) LIKE LOWER(?)")
+            params.append(f"%{context}%")
+        if priority is not None:
+            clauses.append("priority = ?")
+            params.append(priority)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT subject,predicate,object,context,priority,source FROM facts {where} ORDER BY priority ASC, id DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {"subject": r[0], "predicate": r[1], "object": r[2],
+             "context": r[3], "priority": r[4], "source": r[5]}
+            for r in rows
+        ]
+
+    def search(self, query_str: str, limit: int = 10) -> list[dict]:
+        """Search across subject, predicate, and context fields."""
+        terms = query_str.lower().split()
+        results = []
+        seen = set()
+        for term in terms[:5]:
+            if len(term) < 2:
+                continue
+            rows = (self.query(subject=term, limit=limit)
+                    + self.query(predicate=term, limit=limit)
+                    + self.query(context=term, limit=limit))
+            for r in rows:
+                key = (r["subject"], r["predicate"], r["object"])
+                if key not in seen:
+                    seen.add(key)
+                    results.append(r)
+        return sorted(results, key=lambda x: x["priority"])[:limit]
+
+    def delete_by_source(self, source: str) -> int:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM facts WHERE source = ?", (source,))
+            return cur.rowcount
+
+    def count(self, priority: Optional[int] = None) -> int:
+        with self._connect() as conn:
+            if priority is not None:
+                return conn.execute(
+                    "SELECT COUNT(*) FROM facts WHERE priority=?", (priority,)
+                ).fetchone()[0]
+            return conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+
+    def stats(self) -> dict:
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+            p1 = conn.execute("SELECT COUNT(*) FROM facts WHERE priority=1").fetchone()[0]
+            p2 = conn.execute("SELECT COUNT(*) FROM facts WHERE priority=2").fetchone()[0]
+            sources = conn.execute(
+                "SELECT DISTINCT source FROM facts ORDER BY source"
+            ).fetchall()
+            predicates = conn.execute(
+                "SELECT predicate, COUNT(*) FROM facts GROUP BY predicate ORDER BY COUNT(*) DESC"
+            ).fetchall()
+        return {
+            "total_facts": total,
+            "p1_facts": p1,
+            "p2_facts": p2,
+            "sources": [s[0] for s in sources],
+            "predicates": {p[0]: p[1] for p in predicates},
+        }

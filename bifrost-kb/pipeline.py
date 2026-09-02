@@ -45,6 +45,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
+# TRACK 8 (2026-09-02): P1/P2 deterministic fact tier. Both modules are lifted UNCHANGED
+# from bifrost-platform@3fef028 -- own the store, own the extractor, buy nothing.
+from fact_store import QuadStore
+from extract_facts import extract_facts as _extract_facts
+
 # ─── Config ────────────────────────────────────────────────────────────────────
 EMBED_API_BASE   = os.getenv("EMBED_API_BASE",   "http://host.docker.internal:11436/v1")
 EMBED_MODEL      = os.getenv("EMBED_MODEL",      "nomic-embed-text")
@@ -63,6 +68,12 @@ CHROMA_PATH      = os.getenv("CHROMA_PATH",      "/data/chroma")
 INBOX_PATH       = Path(os.getenv("INBOX_PATH",  "/data/inbox"))
 PROCESSED_PATH   = Path(os.getenv("PROCESSED_PATH", "/data/processed"))
 REJECTED_PATH    = Path(os.getenv("REJECTED_PATH",  "/data/rejected"))
+
+# TRACK 8 fact tier. Default ON, but every use site is fail-soft: if the store cannot be
+# opened, or a query raises, the KB must still serve P3 vector retrieval. A knowledge base
+# that refuses to answer because a SIDE tier is unhealthy is worse than one without the tier.
+FACT_TIER_ENABLED = os.getenv("FACT_TIER_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+FACTS_DB_PATH     = os.getenv("FACTS_DB_PATH", "/data/chroma/facts.db")
 
 # ─── Multi-inbox config ───────────────────────────────────────────────────────
 # INBOX_PATHS: comma-separated "path:project" pairs for additional watched inboxes
@@ -156,6 +167,38 @@ app.add_middleware(
 )
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
+
+# TRACK 8: set at startup; stays None if the store cannot be opened.
+quad_store = None
+
+
+def fact_chunks(question: str, limit: int) -> list[dict]:
+    """P1/P2 facts shaped like retrieval chunks so callers can prepend them.
+
+    Deliberately NOT folded into retrieve_context(): that function and rerank_chunks() are the
+    proven P3 path and are left alone, so with an empty or disabled fact store the behaviour is
+    provably identical to before this change. Facts are PREPENDED by the callers and never fed
+    to the reranker -- a deterministic fact has no business being re-scored by a cross-encoder
+    trained on passage relevance.
+    """
+    if not (FACT_TIER_ENABLED and quad_store and limit > 0):
+        return []
+    try:
+        rows = quad_store.search(question, limit=limit)
+    except Exception as e:  # noqa: BLE001 -- the fact tier must never take the KB down
+        log.warning("fact tier search FAILED (%s: %s) -- serving P3 vector results only",
+                    type(e).__name__, e)
+        return []
+    out = []
+    for fr in rows:
+        tier = "FACT:P1" if fr.get("priority") == 1 else "FACT:P2"
+        text = "[%s] %s - %s: %s" % (tier, fr.get("subject"), fr.get("predicate"), fr.get("object"))
+        if fr.get("context"):
+            text += " (context: %s)" % fr["context"]
+        out.append({"text": text, "source": tier, "chunk": 0,
+                    "similarity": 1.0, "tier": tier, "fact": fr})
+    return out
+
 
 def collection_name(project: str, is_session: bool = False) -> str:
     prefix = "sess_" if is_session else "proj_"
@@ -293,7 +336,23 @@ async def ingest_document(
         metadatas=[{"source": filename, "chunk": i, "ingested_at": time.time()} for i in range(len(chunks))],
     )
 
-    return {"filename": filename, "chunks": len(chunks), "project": project}
+    # TRACK 8: extract P1/P2 facts. delete_by_source first so a re-index REPLACES rather
+    # than duplicates. Fail-soft: a fact-extraction error must not fail the ingest, because
+    # the chroma write above has already succeeded and the document IS in the KB.
+    facts_extracted = 0
+    if FACT_TIER_ENABLED and quad_store:
+        try:
+            quad_store.delete_by_source(filename)
+            facts = _extract_facts(text, filename, project)
+            if facts:
+                facts_extracted = quad_store.add_batch(facts, source=filename)
+            log.info("%s: %d facts extracted (P1/P2)", filename, facts_extracted)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: fact extraction FAILED (%s: %s) -- document is still indexed "
+                        "in the vector tier", filename, type(e).__name__, e)
+
+    return {"filename": filename, "chunks": len(chunks), "facts": facts_extracted,
+            "project": project}
 
 
 async def retrieve_context(
@@ -414,6 +473,18 @@ async def startup():
     purge_expired_sessions()
     # Start inbox watcher (covers default + extra inboxes)
     asyncio.create_task(watch_inbox())
+    # TRACK 8: fact tier. Fail-soft on purpose -- a broken fact store must not stop the KB.
+    global quad_store
+    if FACT_TIER_ENABLED:
+        try:
+            quad_store = QuadStore(FACTS_DB_PATH)
+            log.info("fact tier ready: %s (%d facts)", FACTS_DB_PATH, quad_store.count())
+        except Exception as e:  # noqa: BLE001
+            quad_store = None
+            log.error("fact tier DISABLED -- could not open %s (%s: %s). P3 vector retrieval "
+                      "is unaffected.", FACTS_DB_PATH, type(e).__name__, e)
+    else:
+        log.info("fact tier disabled by FACT_TIER_ENABLED")
     log.info("BIFROST Knowledge Base ready")
 
 
@@ -427,6 +498,8 @@ async def health():
         "collections": len(cols),
         "embed_model": EMBED_MODEL,
         "chat_model": CHAT_MODEL,
+        "fact_tier": "enabled" if (FACT_TIER_ENABLED and quad_store) else "disabled",
+        "total_facts": (quad_store.count() if (FACT_TIER_ENABLED and quad_store) else 0),
     }
 
 
@@ -566,7 +639,11 @@ async def retrieve(req: QueryRequest):
     if RERANKER_ENABLED and chunks:
         chunks = rerank_chunks(req.question, chunks, req.top_k)
         reranked = True
-    return {"question": req.question, "project": proj, "chunks": chunks, "reranked": reranked}
+    # TRACK 8: facts on top, after reranking, never through it.
+    facts = fact_chunks(req.question, req.top_k)
+    chunks = facts + chunks
+    return {"question": req.question, "project": proj, "chunks": chunks, "reranked": reranked,
+            "tiers": {"facts": len(facts), "chroma": len(chunks) - len(facts)}}
 
 
 @app.get("/reranker/status")
@@ -577,6 +654,31 @@ async def reranker_status():
         "fetch_k": RERANKER_FETCH_K,
         "top_k": RERANKER_TOP_K,
     }
+
+
+class FactSearchRequest(BaseModel):
+    query: str
+    limit: int = 10
+
+
+@app.get("/facts/stats")
+async def facts_stats():
+    """TRACK 8. Returns enabled:false rather than an error when the tier is off, so a caller
+    can branch on it without treating a deliberate configuration as a fault."""
+    if not (FACT_TIER_ENABLED and quad_store):
+        return {"enabled": False, "reason": "disabled by config" if not FACT_TIER_ENABLED
+                else "store could not be opened -- see startup log"}
+    return {"enabled": True, "db_path": FACTS_DB_PATH, **quad_store.stats()}
+
+
+@app.post("/facts/search")
+async def facts_search(req: FactSearchRequest):
+    """TRACK 8. 503 when the tier is unavailable: unlike /facts/stats this cannot return a
+    meaningful empty result, and a silent [] would read as 'no such fact'."""
+    if not (FACT_TIER_ENABLED and quad_store):
+        raise HTTPException(status_code=503, detail="fact tier not available")
+    results = quad_store.search(req.query, limit=req.limit)
+    return {"query": req.query, "results": results, "count": len(results)}
 
 
 # --- Degenerate-output guard (2026-08-13) -------------------------------------
@@ -616,6 +718,9 @@ async def query(req: QueryRequest):
         chunks = rerank_chunks(req.question, chunks, req.top_k)
     else:
         chunks = chunks[:req.top_k]
+
+    # TRACK 8: facts on top, after reranking, never through it.
+    chunks = fact_chunks(req.question, req.top_k) + chunks
 
     if not chunks:
         context = "No relevant documents found in the knowledge base."

@@ -17,3 +17,5 @@
 !pipeline.py
 !requirements.txt
 !patch_chroma.py
+!fact_store.py
+!extract_facts.py
