@@ -25,3 +25,11 @@ Desktop.ini
 # are working trees; the .bak/.pre-* files and the PRIOR-SPEC dump are local history.
 openclaw/*
 !openclaw/docker-compose.yml
+
+# 2026-09-02: `.env` and `*.bak` were both listed, but neither pattern catches
+# `.env.backup` or `.env.bak-<date>-rotate` -- `git check-ignore` confirmed both
+# WOULD be staged by a `git add -A` into a repo that has a GitHub remote. These
+# files hold the same secrets `.env` does. Widened rather than deleting anything.
+.env.*
+!.env.example
+!.env.sample

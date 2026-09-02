@@ -1,0 +1,16 @@
+# 2026-09-02. Scoped to the image build contexts only -- deliberately NOT a repo-wide rule.
+#
+# Every source file in these contexts was extracted byte-exact from the RUNNING container and
+# is COPYed straight back into the rebuilt image. All of them are CRLF (the Linux images were
+# built from Windows working copies), and patch_chroma.py additionally carries a UTF-8 BOM.
+#
+# core.autocrlf is true here, so ANY normalisation -- in either direction -- changes the bytes
+# that land in /app. The canary's `source_digest` invariant hashes exactly those files inside
+# the container, so a checkout that "helpfully" fixed the line endings would turn every one of
+# these four services red on a change nobody made. -text disables conversion entirely.
+# Same class of trap as fleet_config.json's byte-exact CRLF.
+bifrost-kb/**          -text
+pk-kb-bridge/**        -text
+paperless-kb-bridge/** -text
+bifrost-execsvc/**     -text
+*.whl                  binary
