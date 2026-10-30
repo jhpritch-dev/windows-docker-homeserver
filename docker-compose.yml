@@ -334,6 +334,18 @@ services:
       mosquitto:
         condition: service_healthy
     restart: unless-stopped
+    # The radio can die while the process stays up and reports itself fine
+    # (four nights, 2026-10-27..10-30, ERROR_SERIAL_INIT with every z2m error
+    # counter at zero). This asserts the coordinator socket itself. Do NOT use
+    # z2m's bridge/state topic: that is the signal that lied on all four nights.
+    # Health alone does not restart anything under plain Docker -- see
+    # C:\bifrost-canary\zigbee_watchdog.py, which is the actuator.
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -tn | grep -q '192.168.2.62:6638.*ESTABLISHED'"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
     deploy:
       resources:
         limits:
