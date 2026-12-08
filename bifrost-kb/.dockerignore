@@ -15,7 +15,14 @@
 *
 !Dockerfile
 !pipeline.py
+!onnx/model_quint8_avx2.onnx
+# Deny-by-default means a new directory is invisible until named, and the COPY above
+# would fail rather than silently ship an empty tokenizer dir. Both the directory and
+# its contents need allowing.
+!reranker/
+!reranker/**
 !requirements.txt
 !patch_chroma.py
 !fact_store.py
 !extract_facts.py
+!md_table_split.py

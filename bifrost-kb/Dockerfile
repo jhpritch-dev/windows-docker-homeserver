@@ -34,7 +34,18 @@ RUN python patch_chroma.py
 # imports both at module load, so a missing one is a startup crash rather than a
 # degraded mode -- keep them together.
 COPY fact_store.py extract_facts.py .
-COPY pipeline.py .
+# int8 ONNX reranker graph, 2026-10-20. cross-encoder/ms-marco-MiniLM-L-6-v2
+# onnx/model_quint8_avx2.onnx, 23,200,716 bytes, sha256 c80a8b34256ea453...
+# AVX2 and not AVX-512: this fleet's CPUs are pre-Zen-4. Placed after the pip layer so
+# the fully pinned dependency layer stays cached and a rebuild does not reinstall torch.
+# The COMPLETE reranker model, baked so neither backend needs the network. 6 files,
+# 91,815,758 B (five tokenizer files + model.safetensors), all pinned to revision
+# 233902d25c440f23af6f7d6e94d2946bac0bee0a and hash-checked on the way in.
+# Placed BEFORE pipeline.py so editing pipeline.py does not invalidate this layer --
+# which matters more now that the layer is 90 MB.
+COPY reranker/ ./reranker/
+COPY onnx/model_quint8_avx2.onnx ./onnx/
+COPY md_table_split.py pipeline.py .
 RUN mkdir -p /data/chroma /data/inbox /data/processed /data/rejected
 
 ARG BIFROST_COMMIT=unknown

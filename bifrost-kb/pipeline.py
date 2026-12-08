@@ -42,8 +42,10 @@ import chromadb
 from chromadb.config import Settings
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from md_table_split import split_markdown  # 2026-11-17: tables are not cut mid-row
 
 # TRACK 8 (2026-09-02): P1/P2 deterministic fact tier, from bifrost-platform@3fef028.
 # extract_facts.py is UNCHANGED. fact_store.py is 3fef028 PLUS project scoping: its schema
@@ -103,6 +105,77 @@ RERANKER_MODEL   = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-
 RERANKER_TOP_K   = int(os.getenv("RERANKER_TOP_K", "5"))
 RERANKER_FETCH_K = int(os.getenv("RERANKER_FETCH_K", "50"))
 
+# int8 ONNX reranker, 2026-10-20. DEFAULT IS "torch", so this image behaves exactly like
+# 1.24 until RERANKER_BACKEND is set in compose -- the rebuild is a no-op and the switch is
+# a config change, reversible without another build. Measured in THIS container, 50 pairs at
+# the live 1000-char chunk size: torch 9717.9 ms, int8 5002.0 ms (1.94x), and the consumer's
+# top-5 set AND order were identical. onnxruntime is already pinned in requirements.txt.
+# sentence-transformers' own backend="onnx" is NOT usable here: it requires optimum, which
+# is deliberately not installed, so this path drives onnxruntime directly.
+RERANKER_BACKEND   = os.getenv("RERANKER_BACKEND", "torch").strip().lower()
+RERANKER_ONNX_PATH = os.getenv("RERANKER_ONNX_PATH", "/app/onnx/model_quint8_avx2.onnx")
+# The tokenizer is baked into the image at this path (image 1.26+). The HF cache lives
+# in the container's writable layer, NOT on any of the four mounts, so it is destroyed
+# by every recreate and re-downloaded on the next cold start -- 945,160 B over the
+# network, unauthenticated, plus two probes that MISS. Baking it removes that entirely.
+# If the directory is absent the code falls back to resolving the model name over the
+# network exactly as before, so this is additive and not a new failure mode.
+# One COMPLETE local model directory (image 1.27+): the five tokenizer files AND
+# model.safetensors, 91,815,758 B total, all six pinned to revision
+# 233902d25c440f23af6f7d6e94d2946bac0bee0a so the tokenizer and the weights cannot
+# drift apart. It serves BOTH backends, which is the point: 1.26 baked only the
+# tokenizer, so the torch fallback still resolved the model by hub NAME and would
+# have failed on an airgapped host -- a fallback that only works when nothing is
+# wrong is not a fallback.
+RERANKER_LOCAL_PATH = os.getenv("RERANKER_LOCAL_PATH", "/app/reranker")
+# Kept as an EXPLICIT override so anything that pinned the 1.26 name keeps working.
+# Empty default, so the local dir above is what normally answers.
+RERANKER_TOKENIZER_PATH = os.getenv("RERANKER_TOKENIZER_PATH", "").strip()
+
+
+def _local_model_dir() -> str:
+    """The baked model directory, or "" if there is none.
+
+    Checked for a REAL FILE, not just a directory: an empty or half-copied directory
+    would otherwise satisfy a bare isdir() and then fail inside from_pretrained with a
+    far less obvious error. A presence check that a placeholder satisfies is not a check.
+    """
+    for cand in (RERANKER_TOKENIZER_PATH, RERANKER_LOCAL_PATH):
+        if cand and os.path.isfile(os.path.join(cand, "tokenizer.json")):
+            return cand
+    return ""
+
+
+def _cgroup_cpus(fallback: int = 2) -> int:
+    """This container's actual CPU budget, not the host's processor count.
+
+    os.cpu_count() reports 8 in here while the cgroup quota is 2.0 CPUs, and
+    onnxruntime sizes its intra-op pool from cpu_count by default. Measured on 20 pairs
+    at the live chunk size: 2 threads 712.5 ms against 5298.5 ms when oversubscribed --
+    a 7.4x self-inflicted penalty, and enough to turn the int8 adoption into a
+    REGRESSION. So the thread count is derived from the quota rather than defaulted,
+    and it self-corrects if the `cpus` limit in docker-compose.yml is ever raised.
+    """
+    try:
+        quota, period = open("/sys/fs/cgroup/cpu.max").read().split()
+        if quota != "max":
+            return max(1, int(float(quota) / float(period)))
+    except Exception:
+        pass
+    try:  # cgroup v1
+        q = int(open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read().strip())
+        p = int(open("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read().strip())
+        if q > 0 and p > 0:
+            return max(1, q // p)
+    except Exception:
+        pass
+    return fallback
+
+
+# 0 means 'derive it from the cgroup quota', which is the safe default. An explicit
+# positive value overrides, for testing a different pool size without a rebuild.
+RERANKER_THREADS   = int(os.getenv("RERANKER_THREADS", "0")) or _cgroup_cpus()
+
 # Suppress ChromaDB telemetry capture() signature mismatch (0.5.x bug)
 try:
     from chromadb.telemetry.product import ProductTelemetryClient
@@ -131,30 +204,136 @@ splitter = RecursiveCharacterTextSplitter(
 # ─── Reranker ──────────────────────────────────────────────────────────────────
 _reranker = None
 
+class _OnnxCrossEncoder:
+    """onnxruntime int8 reranker behind CrossEncoder's .predict(pairs) contract.
+
+    Deliberately mimics the interface rather than subclassing anything: rerank_chunks()
+    and the `reranked` status logic then need no change at all, so the 2026-09-28 fix to
+    that control flow is not disturbed by a performance change.
+    """
+
+    def __init__(self, path: str, model_name: str, threads: int = 0):
+        import onnxruntime as ort
+        from transformers import AutoTokenizer
+        opts = ort.SessionOptions()
+        if threads > 0:
+            opts.intra_op_num_threads = threads
+            opts.inter_op_num_threads = 1
+        self._sess = ort.InferenceSession(path, sess_options=opts,
+                                          providers=["CPUExecutionProvider"])
+        self._inputs = [i.name for i in self._sess.get_inputs()]
+        # local_files_only is set ONLY when the baked directory is really there.
+        # Setting it unconditionally would turn a missing directory into a crash
+        # instead of the network fetch this replaces.
+        _local = _local_model_dir()
+        self.tokenizer_local = bool(_local)
+        self.tokenizer_src = _local or model_name
+        self._tok = AutoTokenizer.from_pretrained(
+            self.tokenizer_src, local_files_only=self.tokenizer_local)
+        self._max_len = 512
+
+    def predict(self, pairs, batch_size: int = 32):
+        import numpy as np
+        out = np.empty(len(pairs), dtype="float32")
+        for start in range(0, len(pairs), batch_size):
+            batch = pairs[start:start + batch_size]
+            enc = self._tok([p[0] for p in batch], [p[1] for p in batch],
+                            padding=True, truncation=True, max_length=self._max_len,
+                            return_tensors="np")
+            feed = {n: enc[n].astype("int64") for n in self._inputs}
+            logits = self._sess.run(None, feed)[0]
+            out[start:start + len(batch)] = logits.reshape(len(batch), -1)[:, 0]
+        return out
+
 def get_reranker():
     global _reranker
     if _reranker is None and RERANKER_ENABLED:
+        if RERANKER_BACKEND == "onnx":
+            # Fail-soft on purpose: a missing or unloadable graph must degrade to torch,
+            # not take the KB down. Same principle as the fact tier above.
+            try:
+                _reranker = _OnnxCrossEncoder(RERANKER_ONNX_PATH, RERANKER_MODEL,
+                                              RERANKER_THREADS)
+                log.info(f"Reranker loaded (onnx int8): {RERANKER_ONNX_PATH} "
+                         f"threads={RERANKER_THREADS}")
+                return _reranker
+            except Exception as e:
+                log.warning(f"ONNX reranker unavailable ({e}); falling back to torch")
         from sentence_transformers import CrossEncoder
-        _reranker = CrossEncoder(RERANKER_MODEL)
-        log.info(f"Reranker loaded: {RERANKER_MODEL}")
+        # The fallback must not need the network either. local_files_only is passed
+        # ONLY when the baked dir is really present, so a stripped image still
+        # degrades to a hub fetch rather than crashing.
+        _local = _local_model_dir()
+        if _local:
+            _reranker = CrossEncoder(_local, local_files_only=True)
+            log.info(f"Reranker loaded (torch, baked): {_local}")
+        else:
+            _reranker = CrossEncoder(RERANKER_MODEL)
+            log.info(f"Reranker loaded (torch, from hub): {RERANKER_MODEL}")
     return _reranker
 
 
-def rerank_chunks(query: str, chunks: list[dict], top_k: int) -> list[dict]:
-    """Rerank chunks using cross-encoder. Falls back to original order on error."""
+def _log_rerank_depth(chunks: list[dict], ranked, top_k: int, status: str) -> None:
+    """Route C (STAGE-rerank-fetchk-unlock-by-promotion-depth-2026-10-20, accepted 2026-11-20):
+    log PROMOTION DEPTH -- the embedding positions (1-based) of the rows the cross-encoder put in
+    the final top_k -- so RERANKER_FETCH_K can be chosen from measured traffic.
+
+    RANKS, COUNTS AND SCORES ONLY. Never query text, never document text, never an excerpt or a
+    hash of either: the KB corpus holds the inhouse repository, which has credentials in its
+    history. Non-"applied" calls are logged with null depth so they are excluded, never read as
+    depth 0. Instrumentation must never break /retrieve, so every failure here is swallowed.
+    """
+    try:
+        import json as _json
+        rec = {"n_candidates": len(chunks), "top_k": top_k, "depth_max": None,
+               "depth_each": None, "score_span": None, "status": status}
+        if status == "applied" and ranked:
+            pos = {id(c): i + 1 for i, c in enumerate(chunks)}
+            each = [pos[id(c)] for _, c in ranked[:top_k]]
+            sc = [float(s) for s, _ in ranked]
+            rec.update(depth_max=max(each), depth_each=each,
+                       score_span=round(max(sc) - min(sc), 4))
+        log.info("RERANK_DEPTH " + _json.dumps(rec, separators=(",", ":")))
+    except Exception:  # noqa: BLE001 -- a measurement must not become an outage
+        pass
+
+
+def rerank_chunks(query: str, chunks: list[dict], top_k: int) -> tuple[list[dict], str]:
+    """Rerank chunks using cross-encoder. Returns (chunks, status).
+
+    Y-1 (2026-09-28): this used to return chunks alone, and /retrieve then reported
+    `reranked: true` because RERANKER_ENABLED was set -- not because reranking happened. Both
+    fallback paths below return EMBEDDING order through a normal return, so a consumer that
+    branches on `reranked` (the Igor KB cosine floor does) could be told it was looking at
+    rerank scores while looking at embedding cosines. The caller now learns which it got.
+
+    status is one of:
+        "applied"     the cross-encoder ran and these rows are in rerank order
+        "empty"       nothing to rerank
+        "unavailable" no reranker could be loaded -- rows are in EMBEDDING order
+        "failed"      the reranker raised -- rows are in EMBEDDING order
+
+    The broad except is kept on purpose. A reranker OOM should degrade to embedding order, not
+    500 the endpoint; the defect was never that it caught, it was that it caught SILENTLY.
+    """
+    if not chunks:
+        return [], "empty"
     reranker = get_reranker()
-    if not reranker or not chunks:
-        return chunks[:top_k]
+    if not reranker:
+        _log_rerank_depth(chunks, None, top_k, "unavailable")
+        return chunks[:top_k], "unavailable"
     try:
         pairs = [(query, c["text"]) for c in chunks]
         scores = reranker.predict(pairs)
         ranked = sorted(zip(scores, chunks), key=lambda x: x[0], reverse=True)
         result = [c for _, c in ranked[:top_k]]
         log.info(f"Reranked {len(chunks)} -> {len(result)} chunks")
-        return result
+        _log_rerank_depth(chunks, ranked, top_k, "applied")
+        return result, "applied"
     except Exception as e:
         log.warning(f"Reranker failed, using original order: {e}")
-        return chunks[:top_k]
+        _log_rerank_depth(chunks, None, top_k, "failed")
+        return chunks[:top_k], "failed"
 
 # ─── Session registry (in-memory, survives restarts via ChromaDB collection metadata) ──
 # Sessions stored as collections with prefix "sess_"
@@ -205,6 +384,57 @@ def fact_chunks(question: str, limit: int, project: str) -> list[dict]:
         out.append({"text": text, "source": tier, "chunk": 0,
                     "similarity": 1.0, "tier": tier, "fact": fr})
     return out
+
+
+def apply_top_k(facts: list[dict], chunks: list[dict], top_k: int) -> tuple[list[dict], list[dict]]:
+    """Y-3: spend top_k as a budget on the TOTAL, and report (facts, chroma) as actually served.
+
+    Y-3 (2026-09-28): /retrieve and /query both capped the CHROMA rows at top_k and only THEN
+    prepended the fact rows, so top_k was a ceiling on one tier and a FLOOR on the sum. Measured
+    on the wire: top_k=5 returned 10 rows, top_k=3 returned 6, top_k=1 returned 2 -- an exact 2x,
+    because both tiers were limited by the same top_k. Every consumer that sizes a context window
+    from top_k was handed double, and /query had no field that revealed it.
+
+    top_k now means AT MOST top_k ROWS IN TOTAL. A caller asking for 5 gets at most 5 rows, never
+    10. WHAT A CALLER NOW GETS, precisely:
+        len(response["chunks"]) <= top_k
+        tiers["facts"] + tiers["chroma"] == len(response["chunks"])
+        tiers still reports the SPLIT, so a caller can see how its budget was spent -- it just no
+        longer reports a total larger than the one it asked for.
+
+    The fact tier keeps its purpose and its precedence: deterministic P1/P2 facts are still served
+    ahead of vector passages and still never go through the cross-encoder.
+
+    The budget is NOT simply spent facts-first-until-full. fact_chunks() is asked for top_k facts
+    and bifrost-self holds ~3,800 of them, so the fact tier saturates a small budget nearly always;
+    facts-first would turn "5 facts + 5 passages" into "5 facts + ZERO passages" and quietly switch
+    the P3 vector tier off at the default top_k. So when BOTH tiers have rows, neither may zero the
+    other: facts take at most ceil(top_k/2) -- the larger half on an odd budget, so precedence
+    still shows in the split -- and the P3 tail takes the remainder. Whichever tier under-spends
+    releases its slack to the other, so a short pool never wastes budget, and when only one tier
+    has rows it may use the whole budget. The reservation only ever arbitrates contention.
+
+    Any row dropped to fit the budget is logged, so a truncation is never silent.
+    """
+    if top_k <= 0:
+        return [], []
+    # Contention only: with one tier empty the other may spend everything.
+    fact_cap = max(1, (top_k + 1) // 2) if (facts and chunks) else top_k
+    kept_facts = facts[:fact_cap]
+    kept_chunks = chunks[:top_k - len(kept_facts)]
+    if len(kept_facts) + len(kept_chunks) < top_k:
+        # The P3 tail did not use what the split left it; hand the slack back to the facts.
+        kept_facts = facts[:top_k - len(kept_chunks)]
+    lost_facts = len(facts) - len(kept_facts)
+    lost_chunks = len(chunks) - len(kept_chunks)
+    if lost_facts or lost_chunks:
+        log.warning(
+            "top_k budget %d: serving %d fact + %d chroma = %d rows; dropped %d fact + "
+            "%d chroma. Pre-Y-3 this call would have returned %d rows for top_k=%d.",
+            top_k, len(kept_facts), len(kept_chunks), len(kept_facts) + len(kept_chunks),
+            lost_facts, lost_chunks, len(facts) + len(chunks), top_k,
+        )
+    return kept_facts, kept_chunks
 
 
 def collection_name(project: str, is_session: bool = False) -> str:
@@ -315,8 +545,13 @@ async def ingest_document(
     if not text.strip():
         raise ValueError(f"No text extracted from {filename}")
 
-    # Split into chunks
-    chunks = splitter.split_text(text)
+    # Split into chunks. Markdown goes through the table-aware path, which keeps every
+    # table row whole and repeats the header row on each piece of a long table; every
+    # other format, and any .md with no table, splits exactly as before.
+    if ext == ".md":
+        chunks = split_markdown(text, splitter.split_text, KB_CHUNK_SIZE)
+    else:
+        chunks = splitter.split_text(text)
     log.info(f"{filename}: {len(chunks)} chunks")
 
     # Embed
@@ -656,21 +891,64 @@ class QueryRequest(BaseModel):
     top_k: int = KB_TOP_K
 
 
+def collection_state(project: str, is_session: bool = False) -> str:
+    """'missing' | 'empty' | 'ok' for the collection a request names.
+
+    2026-11-21 (1.29): /retrieve used to answer 200 chunks=[] for both an UNKNOWN project and
+    an EMPTY one, so a wrong project name read exactly like "no relevant documents". The
+    service logged it (C2 LOUD-SIGNAL) but no caller reads the service log.
+    """
+    try:
+        col = chroma.get_collection(collection_name(project, is_session))
+    except Exception:
+        return "missing"
+    return "empty" if col.count() == 0 else "ok"
+
+
 @app.post("/retrieve")
 async def retrieve(req: QueryRequest):
-    """Retrieval only — no generation. For Router integration."""
+    """Retrieval only — no generation. For Router integration.
+
+    Contract (1.29, 2026-11-21):
+      * unknown PROJECT          -> 404 {"error": "project not found", "project", "available"}
+      * existing but EMPTY       -> 200, chunks [], "warning": "empty_collection"
+      * unknown SESSION          -> 200, chunks [], "warning": "session_not_found" (sessions are
+                                    ephemeral, so a missing one is not treated as misconfig)
+      * otherwise unchanged. Every caller surveyed treats a non-200 as "no chunks".
+    """
     is_session = req.session is not None
     proj = req.session if is_session else req.project
+    state = collection_state(proj, is_session)
+    if state == "missing" and not is_session:
+        log.warning("retrieve: project NOT FOUND project=%s -> 404", proj)
+        return JSONResponse(status_code=404, content={
+            "error": "project not found", "project": proj,
+            "available": sorted(p["name"] for p in list_projects())})
     chunks = await retrieve_context(req.question, proj, is_session, req.top_k)
-    reranked = False
+    rerank_status = "disabled"
     if RERANKER_ENABLED and chunks:
-        chunks = rerank_chunks(req.question, chunks, req.top_k)
-        reranked = True
+        chunks, rerank_status = rerank_chunks(req.question, chunks, req.top_k)
+    # Y-1: true ONLY when the cross-encoder actually ran. "disabled", "unavailable" and
+    # "failed" all mean these rows are in embedding order, and a consumer that picks a
+    # similarity floor by scale needs to know that.
+    reranked = rerank_status == "applied"
     # TRACK 8: facts on top, after reranking, never through it.
     facts = fact_chunks(req.question, req.top_k, proj)
+    # Y-3: top_k bounds the TOTAL, not each tier. A caller asking for top_k=5 now receives AT
+    # MOST 5 chunks -- it used to receive up to 10. Facts still come first and still skip the
+    # reranker, but when both tiers have rows neither may zero the other, so the split for
+    # top_k=5 is 3 facts + 2 passages rather than 5 + 5 (before) or 5 + 0 (facts-first).
+    # `tiers` below still reports the split and now always sums to len(chunks) <= top_k.
+    facts, chunks = apply_top_k(facts, chunks, req.top_k)
     chunks = facts + chunks
-    return {"question": req.question, "project": proj, "chunks": chunks, "reranked": reranked,
-            "tiers": {"facts": len(facts), "chroma": len(chunks) - len(facts)}}
+    out = {"question": req.question, "project": proj, "chunks": chunks, "reranked": reranked,
+           "rerank_status": rerank_status,
+           "tiers": {"facts": len(facts), "chroma": len(chunks) - len(facts)}}
+    if state == "empty":
+        out["warning"] = "empty_collection"
+    elif state == "missing":
+        out["warning"] = "session_not_found"
+    return out
 
 
 @app.get("/reranker/status")
@@ -678,6 +956,24 @@ async def reranker_status():
     return {
         "enabled": RERANKER_ENABLED,
         "model": RERANKER_MODEL if RERANKER_ENABLED else None,
+        # Which backend is ACTUALLY serving. Without this there is no way to tell an
+        # int8 deployment from a silent fallback to torch, which is the same class of
+        # defect as a `reranked` flag that does not reflect what happened.
+        "backend": RERANKER_BACKEND,
+        "onnx_path": RERANKER_ONNX_PATH if RERANKER_BACKEND == "onnx" else None,
+        "loaded": type(_reranker).__name__ if _reranker is not None else None,
+        "threads": RERANKER_THREADS,
+        "cgroup_cpus": _cgroup_cpus(),
+        # Where the tokenizer came FROM, and whether the network was involved. A
+        # config path proves intent; `tokenizer_local` proves behaviour.
+        "tokenizer_path": getattr(_reranker, "tokenizer_src", None) or (_local_model_dir() or None),
+        "tokenizer_local": (getattr(_reranker, "tokenizer_local", None)
+                            if _reranker is not None else None),
+        # Whether a complete local model dir (tokenizer AND weights) is present, so
+        # the torch FALLBACK is known to be offline-capable before it is ever needed.
+        "local_model_dir": _local_model_dir() or None,
+        "weights_baked": os.path.isfile(os.path.join(_local_model_dir() or "/nonexistent",
+                                                     "model.safetensors")),
         "fetch_k": RERANKER_FETCH_K,
         "top_k": RERANKER_TOP_K,
     }
@@ -745,12 +1041,20 @@ async def query(req: QueryRequest):
     # answer set. /retrieve reranks it down to top_k; /query did not, so req.top_k was
     # ignored and ~50 chunks went into every prompt. Mirror /retrieve exactly.
     if RERANKER_ENABLED and chunks:
-        chunks = rerank_chunks(req.question, chunks, req.top_k)
+        chunks, _rerank_status = rerank_chunks(req.question, chunks, req.top_k)
+        if _rerank_status not in ("applied", "empty"):
+            # /query returns prose, so it cannot hand the caller a status field. Log it, so a
+            # silent degradation is at least recoverable from the service log.
+            log.warning(f"/query served embedding-order rows: rerank {_rerank_status}")
     else:
         chunks = chunks[:req.top_k]
 
     # TRACK 8: facts on top, after reranking, never through it.
-    chunks = fact_chunks(req.question, req.top_k, proj) + chunks
+    # Y-3: identical doubling to /retrieve, and worse here -- /query returns prose and has no
+    # `tiers` field, so nothing in the response revealed that top_k=5 put 10 chunks in the
+    # prompt. `chunks_used` below is now <= the `top_k` it is returned beside.
+    _facts, chunks = apply_top_k(fact_chunks(req.question, req.top_k, proj), chunks, req.top_k)
+    chunks = _facts + chunks
 
     if not chunks:
         context = "No relevant documents found in the knowledge base."
