@@ -26,6 +26,7 @@ Endpoints:
 
 import os
 import io
+import hashlib
 import uuid
 import time
 import re
@@ -554,29 +555,52 @@ async def ingest_document(
         chunks = splitter.split_text(text)
     log.info(f"{filename}: {len(chunks)} chunks")
 
-    # Embed
-    embeddings = await embed_texts(chunks)
+    # C6 (2026-12-14): re-ingest REPLACES IN PLACE. chroma 0.5.20 never reuses a deleted HNSW
+    # slot (mark_deleted, no replace_deleted), so the old delete-then-add left one dead slot per
+    # chunk per re-ingest: 31,121 in 48 h (12-12..12-14), 99% from two growing .out.txt logs
+    # re-sent every ~5 min. Now: (1) a re-send whose bytes are unchanged is skipped before
+    # embedding; (2) a changed file is UPSERTed under the same `filename::i` ids, which updates
+    # the existing slots, and only the surplus ids (the file shrank) are deleted.
+    # Offline: 31 growing re-ingests 136->166 chunks = 4,585 slots delete+add vs 165 upsert.
+    content_sha256 = hashlib.sha256(content).hexdigest()
+    ids = [f"{filename}::{i}" for i in range(len(chunks))]
 
-    # Store in ChromaDB
     col_name = collection_name(project, is_session)
     col = get_or_create_collection(col_name)
 
-    # Remove existing chunks for this file (re-index)
     try:
-        existing = col.get(where={"source": filename})
-        if existing["ids"]:
-            col.delete(ids=existing["ids"])
-            log.info(f"Removed {len(existing['ids'])} existing chunks for {filename}")
-    except Exception:
-        pass
+        existing = col.get(where={"source": filename}, include=["metadatas"])
+    except Exception as e:  # noqa: BLE001
+        log.warning("%s: could not read existing chunks (%s: %s); upserting without the "
+                    "unchanged check", filename, type(e).__name__, e)
+        existing = {"ids": [], "metadatas": []}
+    old_ids = list(existing.get("ids") or [])
+    old_metas = list(existing.get("metadatas") or [])
 
-    ids = [f"{filename}::{i}" for i in range(len(chunks))]
-    col.add(
+    if (old_ids and set(old_ids) == set(ids) and len(old_metas) == len(old_ids)
+            and all((m or {}).get("content_sha256") == content_sha256 for m in old_metas)):
+        log.info(f"{filename}: unchanged (sha256 {content_sha256[:16]}), {len(ids)} chunks kept; "
+                 "skipped embed and write")
+        return {"filename": filename, "chunks": len(chunks), "facts": 0,
+                "project": project, "unchanged": True}
+
+    # Embed
+    embeddings = await embed_texts(chunks)
+
+    now = time.time()
+    col.upsert(
         ids=ids,
         embeddings=embeddings,
         documents=chunks,
-        metadatas=[{"source": filename, "chunk": i, "ingested_at": time.time()} for i in range(len(chunks))],
+        metadatas=[{"source": filename, "chunk": i, "ingested_at": now,
+                    "content_sha256": content_sha256} for i in range(len(chunks))],
     )
+    stale = sorted(set(old_ids) - set(ids))
+    if stale:
+        col.delete(ids=stale)
+    if old_ids:
+        log.info(f"Replaced {filename} in place: {len(ids)} chunks upserted, "
+                 f"{len(stale)} surplus removed (was {len(old_ids)})")
 
     # TRACK 8: extract P1/P2 facts. delete_by_source first so a re-index REPLACES rather
     # than duplicates. Fail-soft: a fact-extraction error must not fail the ingest, because
