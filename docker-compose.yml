@@ -104,7 +104,7 @@ services:
 
   immich-redis:
     container_name: immich-redis
-    image: redis:7.2-alpine
+    image: redis:pinned-29e8589c3f9b-2026-12-19   # pinned-in-place 2026-12-19 (no recreate; was redis:7.2-alpine; E6/R66)
     restart: unless-stopped
     # 2026-10-15: maxmemory 256mb -> 768mb. Peak was 257.70M against a 256M ceiling with
     # maxmemory-policy noeviction, so redis returned "OOM command not allowed" and immich's
@@ -252,7 +252,7 @@ services:
 
   owncloud-redis:
     container_name: owncloud-redis
-    image: redis:7.2-alpine
+    image: redis:pinned-29e8589c3f9b-2026-12-19   # pinned-in-place 2026-12-19 (no recreate; was redis:7.2-alpine; E6/R66)
     restart: unless-stopped
     command: redis-server --save 60 1 --loglevel warning --maxmemory 128mb --maxmemory-policy allkeys-lru
     healthcheck:
@@ -614,7 +614,7 @@ services:
   # ============================================
 
   paperless-postgres:
-    image: postgres:16-alpine
+    image: postgres:pinned-57c72fd2a128-2026-12-19   # pinned-in-place 2026-12-19 (no recreate; was postgres:16-alpine; E6/R66)
     container_name: paperless-postgres
     profiles: ["ai"]
     restart: unless-stopped
@@ -642,7 +642,7 @@ services:
       - default
 
   paperless-redis:
-    image: redis:7.2-alpine
+    image: redis:pinned-05a97a479bc7-2026-12-19   # pinned-in-place 2026-12-19 (no recreate; was redis:7.2-alpine; E6/R66)
     container_name: paperless-redis
     profiles: ["ai"]
     restart: unless-stopped
@@ -686,7 +686,7 @@ services:
       - default
 
   gotenberg:
-    image: gotenberg/gotenberg:8
+    image: gotenberg/gotenberg:pinned-aa552cc115db-2026-12-19   # pinned-in-place 2026-12-19 (no recreate; was gotenberg/gotenberg:8; E6/R66)
     container_name: gotenberg
     profiles: ["ai"]
     restart: unless-stopped
