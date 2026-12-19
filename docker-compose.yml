@@ -310,7 +310,7 @@ services:
       - default
 
   mosquitto:
-    image: eclipse-mosquitto:2
+    image: eclipse-mosquitto:pinned-fa12172a0513-2026-12-19   # pinned-in-place 2026-12-19 (no recreate; was eclipse-mosquitto:2; E6/R66)
     container_name: mosquitto
     ports:
       - "1883:1883"
