@@ -385,6 +385,7 @@ services:
     container_name: music-assistant
     ports:
       - "8095:8095"
+      - "8097:8097"   # 2026-12-17 stream server: speakers/HA players fetch audio here (publish_ip 192.168.2.4); John: "Go for the yaml edit"
     volumes:
       - musicassistant_config:/data
       - "F:/Music:/music:ro"
@@ -664,7 +665,7 @@ services:
       - default
 
   tika:
-    image: apache/tika:latest
+    image: apache/tika:pinned-fe2c6e3fca77-2026-12-16   # pinned-in-place 2026-12-16 (no recreate; was apache/tika:latest; H4/D14-R66)
     container_name: tika
     profiles: ["ai"]
     restart: unless-stopped
@@ -930,7 +931,7 @@ services:
       - default
 
   stirling-pdf:
-    image: frooodle/s-pdf:latest
+    image: frooodle/s-pdf:pinned-c6872dd056b0-2026-12-16   # pinned-in-place 2026-12-16 (no recreate; was frooodle/s-pdf:latest; H4/D14-R66)
     container_name: stirling-pdf
     profiles: ["ai"]
     ports:

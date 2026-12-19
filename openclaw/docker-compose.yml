@@ -5,7 +5,7 @@
 
 services:
   openclaw-gateway:
-    image: ghcr.io/openclaw/openclaw@sha256:e7849cb6c1ef1ead39ab4be7d85edb2df89611f486e283284c7cf35ce39a20d4
+    image: ghcr.io/openclaw/openclaw@sha256:ea298b62be8955d3ef750e2004a610dd90c3a30e5f9886e5d654d78a0c573218
     container_name: openclaw-gateway
     restart: unless-stopped
     mem_limit: 2g
@@ -14,8 +14,7 @@ services:
       - "18789:18789"
       - "18790:18790"
     volumes:
-      - F:/DockerDesktop/openclaw/data:/home/node/.openclaw
-      - F:/DockerDesktop/openclaw/workspace:/home/node/.openclaw/workspace
+      - openclaw_data:/home/node/.openclaw
       - F:/DockerDesktop/openclaw/repos:/repos:ro
     environment:
       - OPENCLAW_GATEWAY_BIND=lan
@@ -39,16 +38,19 @@ services:
   # CLI sidecar for management commands (onboarding, pairing, probes)
   # Shares network namespace with gateway so it can reach 127.0.0.1:18789
   openclaw-cli:
-    image: ghcr.io/openclaw/openclaw@sha256:e7849cb6c1ef1ead39ab4be7d85edb2df89611f486e283284c7cf35ce39a20d4
+    image: ghcr.io/openclaw/openclaw@sha256:ea298b62be8955d3ef750e2004a610dd90c3a30e5f9886e5d654d78a0c573218
     container_name: openclaw-cli
     profiles: ["cli"]   # only starts when explicitly requested via --profile cli
     network_mode: "service:openclaw-gateway"
     volumes:
-      - F:/DockerDesktop/openclaw/data:/home/node/.openclaw
-      - F:/DockerDesktop/openclaw/workspace:/home/node/.openclaw/workspace
+      - openclaw_data:/home/node/.openclaw
     entrypoint: ["node", "dist/index.js"]
     cap_drop:
       - NET_RAW
       - NET_ADMIN
     security_opt:
       - no-new-privileges:true
+
+volumes:
+  openclaw_data:
+    external: true
