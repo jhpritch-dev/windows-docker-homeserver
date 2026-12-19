@@ -961,7 +961,9 @@ services:
     # 1.32 (2026-12-14): re-ingest updates in place + hash-skip (C6, 6d57e53). Rollback: 1.31 (container bifrost-kb-131-rollback).
     # 1.31 (2026-12-08): provenance only -- same /app *.py as 1.30 (digest 8464acd0...), built from a clean
     # export of windows-docker-homeserver 1e9f5e8 with BIFROST_COMMIT. John: "held-alarm fixes 1-3". Rollback: 1.30
-    image: bifrost/knowledge-base:1.32
+    # 1.33 (2026-12-19): KB_DEDUPE_TEXT collapses duplicate texts at retrieval (7be07a8; STAGE-kb-duplicate-chunks
+    # option 1, John: "Go with your recs"). Rollback: set KB_DEDUPE_TEXT=off and recreate, or image 1.32.
+    image: bifrost/knowledge-base:1.33
     container_name: bifrost-kb
     ports:
       - "8091:8090"
@@ -1045,6 +1047,10 @@ services:
       # reused. A MITIGATION UNDER TEST, not a proven cure: the logger decides it.
       # Revert by deleting this line and recreating the container.
       - MALLOC_ARENA_MAX=2
+      # 1.33 (2026-12-19): one row per document text in the /retrieve candidate list; collapsed copies'
+      # sources ride on the kept row as `also_in`. Measured before/after in
+      # inhouse coordination/pending/OUTCOME-kb-dedupe-text-2026-12-19.md. off = the 1.32 path.
+      - KB_DEDUPE_TEXT=on
     volumes:
       - bifrost-kb-chroma:/data/chroma
       - L:/docker/bifrost-kb/inbox:/data/inbox
