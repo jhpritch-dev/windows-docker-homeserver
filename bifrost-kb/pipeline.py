@@ -106,6 +106,18 @@ RERANKER_MODEL   = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-
 RERANKER_TOP_K   = int(os.getenv("RERANKER_TOP_K", "5"))
 RERANKER_FETCH_K = int(os.getenv("RERANKER_FETCH_K", "50"))
 
+# 1.33 (2026-12-19, STAGE-kb-duplicate-chunks-2026-12-19 option 1; John: "Go with your recs").
+# 21.4% of proj_bifrost-self rows repeat another row's TEXT under a different source (one text
+# under 471 sources), so top-k slots were spent on copies of one passage. With the flag on,
+# retrieve_context() over-fetches KB_DEDUPE_OVERFETCH x fetch_k candidates, keeps the FIRST
+# (nearest) row per document-text sha1, caps the survivors at fetch_k (so the reranker does the
+# same amount of work as before), and lists the collapsed copies' sources on the kept row as
+# `also_in` = {"count": n, "sources": [first KB_DEDUPE_ALSO_IN_MAX paths]}. Read-side only: no
+# row is changed or deleted. Default OFF: with the flag off the function is the 1.32 code path.
+KB_DEDUPE_TEXT      = os.getenv("KB_DEDUPE_TEXT", "off").strip().lower() in ("1", "on", "true", "yes")
+KB_DEDUPE_OVERFETCH = max(1, int(os.getenv("KB_DEDUPE_OVERFETCH", "3")))
+KB_DEDUPE_ALSO_IN_MAX = max(0, int(os.getenv("KB_DEDUPE_ALSO_IN_MAX", "3")))
+
 # int8 ONNX reranker, 2026-10-20. DEFAULT IS "torch", so this image behaves exactly like
 # 1.24 until RERANKER_BACKEND is set in compose -- the rebuild is a no-op and the switch is
 # a config change, reversible without another build. Measured in THIS container, 50 pairs at
@@ -656,10 +668,11 @@ async def retrieve_context(
 
     # Fetch more candidates for reranking when enabled
     fetch_k = RERANKER_FETCH_K if RERANKER_ENABLED else top_k
+    n_query = fetch_k * KB_DEDUPE_OVERFETCH if KB_DEDUPE_TEXT else fetch_k
     q_embed = await embed_texts([question])
     results = col.query(
         query_embeddings=q_embed,
-        n_results=min(fetch_k, col.count()),
+        n_results=min(n_query, col.count()),
         include=["documents", "metadatas", "distances"],
     )
 
@@ -675,7 +688,42 @@ async def retrieve_context(
             "chunk": meta.get("chunk", 0),
             "similarity": round(1 - dist, 3),
         })
+    if KB_DEDUPE_TEXT:
+        chunks = dedupe_by_text(chunks, fetch_k)
     return chunks
+
+
+def dedupe_by_text(chunks: list[dict], cap: int) -> list[dict]:
+    """1.33: keep the first (nearest) row per document text; attach the rest as `also_in`.
+
+    Input is in distance order, so "first" is the nearest copy. The survivors are capped at
+    `cap` (fetch_k). A collapse is logged as counts only -- never text or a hash of it (see
+    _log_rerank_depth for why). Must never break /retrieve: on any error the input is
+    returned cut to `cap`, i.e. what the flag-off path would have returned had it fetched
+    the same rows.
+    """
+    try:
+        kept, by_hash, collapsed = [], {}, 0
+        for c in chunks:
+            h = hashlib.sha1((c.get("text") or "").encode("utf-8", "surrogatepass")).hexdigest()
+            first = by_hash.get(h)
+            if first is None:
+                by_hash[h] = c
+                kept.append(c)
+                continue
+            collapsed += 1
+            also = first.setdefault("also_in", {"count": 0, "sources": []})
+            also["count"] += 1
+            if len(also["sources"]) < KB_DEDUPE_ALSO_IN_MAX:
+                also["sources"].append(c.get("source", "unknown"))
+        out = kept[:cap]
+        if collapsed:
+            log.info("DEDUPE_TEXT fetched=%d distinct=%d collapsed=%d served=%d",
+                     len(chunks), len(kept), collapsed, len(out))
+        return out
+    except Exception as e:  # noqa: BLE001 -- a dedupe must not become an outage
+        log.warning("DEDUPE_TEXT failed (%s); serving undeduped rows", type(e).__name__)
+        return chunks[:cap]
 
 
 # ─── Inbox watcher (multi-inbox support) ───────────────────────────────────────
