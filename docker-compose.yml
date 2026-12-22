@@ -1071,8 +1071,9 @@ services:
         # 1536M limit -- so a `compose up` against the previous values would have OOM-killed
         # the KB rather than just shrinking it. The reranker (cross-encoder ms-marco) is what
         # makes the footprint large.
+        # 2026-12-22: limit 4G -> 6G (the KB was running at its 4G limit).
         limits:
-          memory: 4G
+          memory: 6G
           cpus: "2.0"
         reservations:
           memory: 1G
